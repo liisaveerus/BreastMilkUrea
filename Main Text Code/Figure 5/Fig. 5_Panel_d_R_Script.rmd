@@ -1,0 +1,430 @@
+---
+title: "Captown_shotgun"
+author: "HS"
+date: "2025-10-3"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## library
+```{r}
+#if (!require("BiocManager", quietly = TRUE)) { install.packages("BiocManager")}; BiocManager::install("SQMtools")
+library(SQMtools)
+library(patchwork)
+library(Maaslin2)
+library(ComplexHeatmap)
+library(Cairo)
+library(RColorBrewer)
+library(tidyverse)
+```
+
+## metadata
+```{r}
+meta <- read.csv("../Captown_stool/CapeTown_MetaData.csv")  
+meta <- meta %>% filter(!is.na(BW4WholeStool_R1))
+meta <- meta %>% 
+  mutate(Urea_cat = case_when(StandardisedUreatimes1000_ugpermg < 10 ~ "Low",
+                              StandardisedUreatimes1000_ugpermg < 20 ~ "Medium",
+                              StandardisedUreatimes1000_ugpermg >= 20 ~ "High"))
+```
+
+## load SQM
+```{r message=FALSE, warning=FALSE}
+project <- loadSQM("../Captown_stool/Sqm_CaptownBF_co", load_sequences = FALSE)
+```
+
+## subset urea related KO
+```{r}
+sub_project <- subsetFun(project, fun = 'urea', rescale_tpm = F,rescale_copy_number = F, 
+                         trusted_functions_only = TRUE, ignore_unclassified_functions = TRUE)
+
+sub_project2 <- subsetFun(project, fun = 'urea', rescale_tpm = F,rescale_copy_number = F, 
+                         trusted_functions_only = FALSE, ignore_unclassified_functions = FALSE)
+```
+
+## plot heatmap COG
+```{r}
+p <- plotFunctions(sub_project, fun_level = "COG", count = "tpm", base_size = 11, N = 25,
+                   metadata_groups = list("MotherHIVPos" = meta %>% filter(MotherHIV == "Positive") %>% pull(InfantStoolID),
+                                          "MotherHIVNeg" = meta %>% filter(MotherHIV == "Negative") %>% pull(InfantStoolID)))
+p <- p + labs(x = "") + scale_y_discrete(expand=c(0,0)) + scale_x_discrete(expand=c(0,0)) + 
+  theme(axis.text.x = element_text(angle = 90), panel.grid = element_blank())
+
+ggsave(filename = "Captown_out/Urea_COG_heatmap.svg", plot = p, width = 9, height = 9, units = "in", dpi = 300)
+```
+
+## plot heatmap KEGG
+```{r}
+dat_tmp <- sub_project$functions$KEGG$tpm
+dat_anno <- data.frame(anno = sub_project$misc$KEGG_names, 
+                       KO = names(sub_project$misc$KEGG_names))
+
+dat_ <- as.data.frame(dat_tmp) %>% rownames_to_column(var = "KO") %>% 
+  left_join(dat_anno, by = "KO") %>% 
+  filter(str_detect(anno, "urea"))
+  
+mat <- dat_ %>% select(-anno) %>% column_to_rownames(var = "KO") %>% as.matrix()
+
+mat_break <- quantile(mat, c(0.01, 0.25 ,0.5, 0.75, 0.99)) %>% round(., digits = 0)
+mat_break_label <- mat_break
+mat_col_fun <- circlize::colorRamp2(mat_break, 
+                                    # c("#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                    c("#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+
+mat_col_fun2 <- circlize::colorRamp2(c(0, mat_break), 
+                                      #c("grey70", "#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                     c("grey70","#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+df_row_name_label = structure(str_c(dat_$KO," ",dat_$anno), names = dat_$KO)
+
+df_col = meta %>% dplyr::select(MotherHIV,MotherID) %>% 
+  mutate(Grp = str_c("MotherHIV", str_extract(MotherHIV, "^[a-zA-Z]{3}"))) %>% 
+  mutate(Grp = factor(Grp, levels = c("MotherHIVPos","MotherHIVNeg"), ordered = TRUE))
+
+p1 = Heatmap(mat, 
+             show_heatmap_legend = FALSE,
+             col = mat_col_fun, 
+             cluster_columns = TRUE,
+             column_split = df_col$Grp,
+             show_column_names = TRUE,
+             column_names_gp = gpar(fontsize = 8),
+             column_dend_height = unit(15, "mm"),
+             cluster_rows = TRUE,
+             row_names_gp = gpar(fontsize = 8),
+             row_labels = df_row_name_label,
+             row_dend_width = unit(15, "mm"),
+             row_names_max_width = max_text_width(df_row_name_label, gp = gpar(fontsize = 8)),
+             height = unit(6, "mm")*dim(mat)[1],
+             width = unit(6, "mm")*dim(mat)[2]
+)
+lgd1 = Legend(col_fun = mat_col_fun, title = "TPM", 
+              at = mat_break,                 
+              labels = mat_break, 
+              title_position = "topleft",
+              labels_gp = gpar(fontsize = 8, fontface = "bold"), 
+              title_gp = gpar(fontsize = 8, fontface = "bold"))
+pd = packLegend(list = list(lgd1), direction = "vertical")  
+p = draw(p1, annotation_legend_side = "left", annotation_legend_list = pd)
+
+CairoSVG(file = paste0("Captown_out/Urea_related_KO_HIV_splited.svg"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4, 
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off() 
+
+pdf(file = paste0("Captown_out/Urea_related_KO_HIV_splited.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off()
+
+p2 = Heatmap(mat, 
+             show_heatmap_legend = FALSE,
+             col = mat_col_fun, 
+             cluster_columns = TRUE,
+             show_column_names = TRUE,
+             column_names_gp = gpar(fontsize = 8),
+             column_dend_height = unit(15, "mm"),
+             cluster_rows = TRUE,
+             row_names_gp = gpar(fontsize = 8),
+             row_labels = df_row_name_label,
+             row_dend_width = unit(15, "mm"),
+             row_names_max_width = max_text_width(df_row_name_label, gp = gpar(fontsize = 8)),
+             height = unit(6, "mm")*dim(mat)[1],
+             width = unit(6, "mm")*dim(mat)[2]
+) 
+
+p = draw(p2, annotation_legend_side = "left", annotation_legend_list = pd)
+
+CairoSVG(file = paste0("Captown_out/Urea_related_KO_HIV_NO_split.svg"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4, 
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off() 
+
+pdf(file = paste0("Captown_out/Urea_related_KO_HIV_NO_split.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off()
+
+```
+
+## plot most abundance urea taxa
+```{r}
+get_top_n_taxa_percent <- function(dat, n, taxarank){
+  dat_mean <- data.frame(Taxa = rownames(dat), Mean = rowMeans(dat)) %>% 
+    top_n(n, Mean) %>% arrange(desc(Mean))
+  
+  dat_ <- dat %>% t() %>% as.data.frame() %>% 
+    rownames_to_column(var = "SampleID") %>% 
+    pivot_longer(cols = -SampleID)
+  
+  dat_topN <- dat_ %>% filter(name %in% dat_mean$Taxa)
+  
+  dat_topNsum <- dat_topN %>% group_by(SampleID) %>% 
+    summarise(Sum1 = sum(value))
+  
+  dat_totalsum <- data.frame(SampleID = colnames(dat),
+                             Sum2 = colSums(dat))
+  
+  dat_sum_other <- inner_join(dat_topNsum, dat_totalsum, by = "SampleID") %>% 
+    mutate(name = "Other", value = Sum2 - Sum1) %>% 
+    select(SampleID, name, value)
+  
+  dat_plot <- rbind(dat_topN, dat_sum_other)
+  list(dat = dat_plot, taxa = dat_mean$Taxa)
+}
+
+plot_top_taxa <- function(res, taxa_col, taxarank, meta){
+  dat_p <- res$dat %>% left_join(meta, by = c("SampleID"="InfantStoolID")) %>% 
+    mutate(name = factor(name, levels = c(res$taxa, "Other"), ordered = TRUE))
+  ylim <- c(0, (dat_p %>% group_by(SampleID) %>% summarise(sum = sum(value)) %>% pull(sum) %>% max())*1.05)
+  
+  p1 <- ggplot(dat_p %>% filter(MotherHIV == "Negative"), aes(x = SampleID, y = value)) + 
+    geom_col(aes(fill = name, color = name), width = 0.8) + 
+    scale_color_manual(values = taxa_col, name = taxarank, aesthetics = c("color","fill")) + 
+    scale_y_continuous(limits = ylim, expand = c(0,0)) + 
+    labs(x = "", y = "Percentage",title = "MotherHIVNeg") + 
+    theme_bw() + 
+    theme(
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      axis.text.x = element_text(angle = 90))
+  
+  p2 <- ggplot(dat_p %>% filter(MotherHIV == "Positive"), aes(x = SampleID, y = value)) + 
+    geom_col(aes(fill = name, color = name), width = 0.8) + 
+    scale_color_manual(values = taxa_col, name = taxarank, aesthetics = c("color","fill")) + 
+    scale_y_continuous(limits = ylim, expand = c(0,0)) + 
+    labs(x = "", y = "Percentage", title = "MotherHIVPos") + 
+    theme_bw() + 
+    theme(
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      axis.text.x = element_text(angle = 90))
+  
+  p <- p1 + p2 + plot_layout(guides = "collect", axes = "collect_y")
+  p
+  
+}
+
+col_vector = c(brewer.pal(7, "Set2"),
+               brewer.pal(8, "Set1"), 
+               brewer.pal(12, "Paired"),
+               brewer.pal(7, "Accent")) %>% unique()
+n <- 10
+#### genus
+dat <- sub_project$taxa$genus$percent
+res_g <- get_top_n_taxa_percent(dat, n)
+taxa_col = c(col_vector[1:length(res_g$taxa)],"Gray50")
+names(taxa_col) = c(res_g$taxa, "Other")
+
+p <- plot_top_taxa(res = res_g, taxa_col = taxa_col, taxarank = "Genus", meta = meta)
+
+ggsave(filename = "Captown_out/Taxa_urea_related_geuns_bar_reordered.pdf", 
+       device = cairo_pdf, plot = p, width = 7, height = 5, units = "in", dpi = 300)
+
+ggsave(filename = "Captown_out/Taxa_urea_related_geuns_bar_reordered.svg", 
+      plot = p, width = 7, height = 5, units = "in", dpi = 300)
+
+#### species
+dat <- sub_project$taxa$species$percent
+res <- get_top_n_taxa_percent(dat, n)
+taxa_col = c(col_vector[1:length(res$taxa)],"Gray50")
+names(taxa_col) = c(res$taxa, "Other")
+
+p <- plot_top_taxa(res = res, taxa_col = taxa_col, taxarank = "Species", meta = meta)
+
+ggsave(filename = "Captown_out/Taxa_urea_related_species_bar_reordered.pdf", 
+       device = cairo_pdf, plot = p, width = 7, height = 5, units = "in", dpi = 300)
+
+ggsave(filename = "Captown_out/Taxa_urea_related_species_bar_reordered.svg", 
+      plot = p, width = 7, height = 5, units = "in", dpi = 300)
+
+```
+
+## Contribution with correct taxa
+```{r}
+dat_anno <- data.frame(anno = sub_project$misc$KEGG_names, 
+                       Kegg_id = names(sub_project$misc$KEGG_names))
+
+sample_id <- 'C-0146-B'
+
+dat_all <- lapply(meta$InfantStoolID, function(sample_id){
+  temp_project <- subsetSamples(
+    sub_project, samples = sample_id, remove_missing = TRUE)
+  
+  orf_tpm <- temp_project$orfs$tpm
+  orf_tpm <- orf_tpm %>% as.data.frame()
+  names(orf_tpm) <- "tpm"
+  orf_tpm <- orf_tpm %>% 
+    rownames_to_column(var = "id")
+  
+  orf_ab <- temp_project$orfs$abund
+  orf_ab <- orf_ab %>% as.data.frame()
+  names(orf_ab) <- "abundance"
+  orf_ab <- orf_ab %>% 
+    rownames_to_column(var = "id")
+  
+  orf_table <- temp_project$orfs$table 
+  orf_table <- orf_table %>% as.data.frame() %>% 
+    rownames_to_column(var = "id") %>% 
+    rename(contig_id = `Contig ID`)
+  
+  contig_taxa <- temp_project$contigs$tax %>% as.data.frame() %>% 
+    rownames_to_column(var = "contig_id") %>% 
+    mutate(taxa = str_c(superkingdom,phylum,class,order,family,genus,sep = ";")) %>% 
+    select(contig_id, taxa)
+  
+  orf_table <- orf_table %>% left_join(contig_taxa, by = "contig_id")  %>% 
+    transmute(id, contig_id, taxa, Kegg_id =  str_remove(`KEGG ID`, "\\*$"))
+  
+  dat_ <- inner_join(orf_tpm, orf_ab, by = "id") %>% 
+    left_join(orf_table, by = "id") 
+  
+  dat_sum <- dat_ %>% filter(str_detect(Kegg_id,"^K"),) %>% 
+    group_by(Kegg_id, taxa) %>% 
+    summarise(abundance = sum(abundance)) %>% ungroup()
+  
+  dat_sum2 <- dat_sum %>% 
+    pivot_wider(id_cols = taxa, names_from = Kegg_id, values_from = abundance) %>% 
+    column_to_rownames(var = "taxa")
+  
+  dat_sum3 <- dat_sum2[rowSums(dat_sum2, na.rm = TRUE)>0,]
+  
+  dat_sum4 <- sweep(dat_sum3, 2, colSums(dat_sum3, na.rm = TRUE), '/')
+  
+  res <- dat_sum4 %>% rownames_to_column(var = "taxa") %>% 
+    pivot_longer(cols = -taxa, names_to = "Kegg_id", values_to = "Proportion") %>% 
+    mutate(SampleID = sample_id) %>% 
+    left_join(dat_sum, by = c("Kegg_id","taxa"))
+  
+  res
+}) %>% do.call(rbind, .)
+
+dat_mean_p <- dat_all %>% 
+  group_by(taxa, Kegg_id) %>% 
+  summarise(Proportion = mean(Proportion, na.rm = TRUE))
+
+dat_sum_ab <- dat_all %>% 
+  group_by(taxa, Kegg_id) %>% 
+  summarise(abundance = sum(abundance, na.rm = TRUE))
+
+dat_sum_ab2 <- dat_all %>% 
+  group_by(Kegg_id) %>% 
+  summarise(abundance = sum(abundance, na.rm = TRUE)) %>% 
+  left_join(dat_anno, by = "Kegg_id")
+
+dat_sum_ab3 <- dat_all %>% 
+  group_by(taxa) %>% 
+  summarise(abundance = sum(abundance, na.rm = TRUE))
+
+top_taxa <- dat_sum_ab3 %>% filter(abundance > 1000)
+top_taxa <- cbind(top_taxa,
+                  as.data.frame(str_split_fixed(top_taxa$taxa, ";", n = 6)))
+top_taxa <- top_taxa %>% 
+  mutate(Genus = str_replace(V6, " ","_")) %>% 
+  select(taxa, Genus, abundance)
+
+genus_percent <- sub_project$taxa$genus$percent 
+genus_percent_mean <- data.frame(G1 = rownames(genus_percent),
+                                 percent = rowMeans(genus_percent)) %>% 
+  mutate(Genus = str_replace(G1, " ","_")) %>% select(-G1)
+
+top_taxa <- top_taxa %>% left_join(genus_percent_mean, by = "Genus")
+
+save(file = "KO_contribution_correct.Rdata",
+     dat_all, dat_mean_p, dat_sum_ab,dat_sum_ab2,dat_sum_ab3,top_taxa)
+
+library(ComplexHeatmap)
+
+mat_break <- quantile(dat_mean_p$Proportion*100, c(0.01, 0.25 ,0.5, 0.75, 0.99), na.rm = TRUE) %>% 
+  round(., digits = 2)
+mat_break_label <- mat_break
+mat_col_fun <- circlize::colorRamp2(mat_break, 
+                                    # c("#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                    c("#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+
+mat_col_fun2 <- circlize::colorRamp2(c(0, mat_break), 
+                                     # c("grey70", "#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                     c("grey70","#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+
+lgd1 = Legend(col_fun = mat_col_fun, title = "% contribution", 
+              at = mat_break,                 
+              labels = mat_break, 
+              title_position = "topleft",
+              labels_gp = gpar(fontsize = 8, fontface = "bold"), 
+              title_gp = gpar(fontsize = 8, fontface = "bold"))
+pd = packLegend(list = list(lgd1), direction = "vertical")  
+
+## Row taxa
+dat_mean_p_h <- dat_mean_p %>%
+  left_join(top_taxa, by = "taxa") %>%
+  filter(!is.na(Genus)) %>% ungroup() %>%
+  select(-c(taxa,abundance)) %>%
+  pivot_wider(id_cols = Genus, names_from = Kegg_id, values_from = Proportion)
+
+na_id <- which(colSums(is.na(dat_mean_p_h))==27) %>% names()
+
+mat <- dat_mean_p_h %>% select(-Genus) %>% select(-all_of(na_id)) %>% as.matrix()
+rownames(mat) <- dat_mean_p_h$Genus
+mat <- mat*100
+mat[is.na(mat)] <- 0
+
+dat_col <- dat_sum_ab2 %>% filter(!(Kegg_id %in% na_id))
+column_ha = columnAnnotation(abundance = anno_barplot(dat_col$abundance,
+                                                      which = "column"),
+                             annotation_name_gp = gpar(fontsize = 8))
+
+row_ha = rowAnnotation(percent = anno_barplot(top_taxa$percent,
+                                              which = "row"),
+                       annotation_name_gp = gpar(fontsize = 8))
+
+p2 <- Heatmap(mat,
+              show_heatmap_legend = FALSE,
+              col = mat_col_fun2,
+              cluster_columns = TRUE,
+              show_column_names = TRUE,
+              column_names_gp = gpar(fontsize = 8),
+              column_dend_height = unit(20, "mm"),
+              cluster_rows = TRUE,
+              row_names_gp = gpar(fontsize = 8),
+              row_dend_width = unit(20, "mm"),
+              row_names_max_width = max_text_width(rownames(mat), gp = gpar(fontsize = 8)),
+              top_annotation = column_ha,
+              right_annotation = row_ha,
+              height = unit(6, "mm")*dim(mat)[1],
+              width = unit(6, "mm")*dim(mat)[2]
+)
+
+p = draw(p2, annotation_legend_side = "left", annotation_legend_list = pd)
+
+CairoSVG(file = paste0("Captown_out/KO_taxa_contribution_average_sample_colkegg_NAgrey_narmed_correct.svg"),
+         width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+         height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off()
+
+pdf(file = paste0("Captown_out/KO_taxa_contribution_average_sample_colkegg_NAgrey_narmed_correct.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off()
+```
+
+## log
+```{r}
+sessionInfo()
+```
+
+
+
+
+
+
+
+
+
+

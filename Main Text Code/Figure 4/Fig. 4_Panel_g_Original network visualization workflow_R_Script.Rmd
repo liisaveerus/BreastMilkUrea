@@ -1,0 +1,466 @@
+---
+title: "Milk_Urea_network_analysis"
+author: "HS"
+date: "2024-08-28"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## library
+```{r message=FALSE, warning=FALSE}
+library(phyloseq)
+library(rstatix)
+library(SpiecEasi)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(influential)
+library(ggpubr)
+library(tidyverse)
+```
+
+## data import
+```{r }
+phylo <- readRDS("../HumanMilk_PHYLOSEQ.rds")
+meta_all <- phylo@sam_data@.Data %>% as.data.frame()
+names(meta_all) <- phylo@sam_data@names
+meta_all$SampleID <- phylo@sam_data@row.names
+
+taxa <- tax_table(phylo@tax_table) %>% as.matrix() %>% as.data.frame() %>% rownames_to_column(var = "id")
+taxa <- taxa %>% mutate(ASV = str_c("asv_", 1:nrow(taxa)),
+                        Kingdom = str_replace_na(Kingdom,""), Kingdom = str_replace(Kingdom,"d__","k_"),
+                        Phylum = str_replace_na(Phylum,""), Phylum = str_c("p_",Phylum),
+                        Class = str_replace_na(Class,""), Class = str_c("c_",Class),
+                        Order = str_replace_na(Order,""), Order = str_c("o_",Order),
+                        Family = str_replace_na(Family,""), Family = str_c("f_",Family),
+                        Genus = str_replace_na(Genus,""), Genus = str_c("g_",Genus),
+                        Species = str_replace_na(Species,""), Species = str_c("s_",Species),
+                        taxa_long = str_c(Kingdom,Phylum,Class,Order,Family,Genus,Species,ASV,sep = ";")
+)
+```
+
+## Co-abundance network.read result from Milk_Urea_network.Rmd, corr>0.2, p <0.05
+### ASV
+#### 1 week
+```{r}
+dat_edge <- read.table("../network/ASVs_by_age3/edge_list_1First_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/ASVs_by_age3/node_list_1First_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Species != "s_" ~ str_c(str_remove(Genus, "g_"), str_remove(Species, "s_"), ASV, sep = ";"),
+                           Species == "s_" & Genus != "g_" ~ str_c(str_remove(Genus, "g_"), "s_", ASV, sep = ";"),
+                           Species == "s_" & Genus == "g_" ~ str_c(Family, "g_", "s_", ASV, sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(5) 
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Age_1First_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Age_1First_cor_0.2_p0.05",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+# set.seed(5)
+# g <- ggraph(gg, layout = "fr") +
+#   geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+#   geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.7) +
+#   geom_node_text(aes(label = label), alpha = 0.8, repel = TRUE) + 
+#   scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+#   theme_graph()
+# 
+# ggsave(filename = paste0("network_for_MS/Age_1First_cor_0.2_p0.05_nohighlight.pdf"), plot = g,
+#        device = cairo_pdf, width = 7, height = 5, dpi = 300)
+# 
+# ggsave(filename = paste0("network_for_MS/Age_1First_cor_0.2_p0.05_nohighlight.svg"), plot = g,
+#        width = 7, height = 5, dpi = 300)
+
+```
+
+
+#### 1-4 month
+```{r}
+dat_edge <- read.table("../network/ASVs_by_age3/edge_list_2Second_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/ASVs_by_age3/node_list_2Second_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Species != "s_" ~ str_c(str_remove(Genus, "g_"), str_remove(Species, "s_"), ASV, sep = ";"),
+                           Species == "s_" & Genus != "g_" ~ str_c(str_remove(Genus, "g_"), "s_", ASV, sep = ";"),
+                           Species == "s_" & Genus == "g_" ~ str_c(Family, "g_", "s_", ASV, sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(1)
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Age_2Second_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Age_2Second_cor_0.2_p0.05.",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+
+
+# set.seed(1)
+# g <- ggraph(gg, layout = "fr") +
+#   geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+#   geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.7) +
+#   geom_node_text(aes(label = label), alpha = 0.8, repel = TRUE) + 
+#   scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+#   theme_graph()
+# 
+# ggsave(filename = paste0("network_for_MS/Age_2Second_cor_0.2_p0.05_nohighlight.pdf"), plot = g,
+#        device = cairo_pdf, width = 7, height = 5, dpi = 300)
+# 
+# ggsave(filename = paste0("network_for_MS/Age_2Second_cor_0.2_p0.05_nohighlight.svg"), plot = g,
+#        width = 7, height = 5, dpi = 300)
+
+```
+
+#### 5-12 month
+```{r}
+dat_edge <- read.table("../network/ASVs_by_age3/edge_list_3Third_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/ASVs_by_age3/node_list_3Third_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Species != "s_" ~ str_c(str_remove(Genus, "g_"), str_remove(Species, "s_"), ASV, sep = ";"),
+                           Species == "s_" & Genus != "g_" ~ str_c(str_remove(Genus, "g_"), "s_", ASV, sep = ";"),
+                           Species == "s_" & Genus == "g_" ~ str_c(Family, "g_", "s_", ASV, sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(2)
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Age_3Third_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Age_3Third_cor_0.2_p0.05",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+
+# set.seed(2)
+# g <- ggraph(gg, layout = "fr") +
+#   geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+#   geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.7) +
+#   geom_node_text(aes(label = label), alpha = 0.8, repel = TRUE) + 
+#   scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+#   theme_graph()
+# 
+# ggsave(filename = paste0("network_for_MS/Age_3Third_cor_0.2_p0.05_nohighlight.pdf"), plot = g,
+#        device = cairo_pdf, width = 7, height = 5, dpi = 300)
+# 
+# ggsave(filename = paste0("network_for_MS/Age_3Third_cor_0.2_p0.05_nohighlight.svg"), plot = g,
+#        width = 7, height = 5, dpi = 300)
+```
+
+### Species
+#### 1 week
+```{r}
+dat_edge <- read.table("../network/species_by_age3/edge_list_1First_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/species_by_age3/node_list_1First_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Species != "s_" ~ str_c(str_remove(Genus, "g_"), str_remove(Species, "s_"), sep = ";"),
+                           Species == "s_" & Genus != "g_" ~ str_c(str_remove(Genus, "g_"), "s_", sep = ";"),
+                           Species == "s_" & Genus == "g_" & Family != "f_" ~ str_c(str_c(Family, "f_"), "g_", "s_", sep = ";"),
+                           Species == "s_" & Genus == "g_" & Family == "f_" ~ str_c(Order, "f_", "g_", "s_", sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(5) 
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Species_Age_1First_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Species_Age_1First_cor_0.2_p0.05",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+```
+
+
+#### 1-4 month
+```{r}
+dat_edge <- read.table("../network/species_by_age3/edge_list_2Second_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/species_by_age3/node_list_2Second_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Species != "s_" ~ str_c(str_remove(Genus, "g_"), str_remove(Species, "s_"), sep = ";"),
+                           Species == "s_" & Genus != "g_" ~ str_c(str_remove(Genus, "g_"), "s_", sep = ";"),
+                           Species == "s_" & Genus == "g_" & Family != "f_" ~ str_c(str_c(Family, "f_"), "g_", "s_", sep = ";"),
+                           Species == "s_" & Genus == "g_" & Family == "f_" ~ str_c(Order, "f_", "g_", "s_", sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(1)
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Species_Age_2Second_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Species_Age_2Second_cor_0.2_p0.05.",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+
+```
+
+#### 5-12 month
+```{r}
+dat_edge <- read.table("../network/species_by_age3/edge_list_3Third_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/species_by_age3/node_list_3Third_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Species != "s_" ~ str_c(str_remove(Genus, "g_"), str_remove(Species, "s_"), sep = ";"),
+                           Species == "s_" & Genus != "g_" ~ str_c(str_remove(Genus, "g_"), "s_", sep = ";"),
+                           Species == "s_" & Genus == "g_" & Family != "f_" ~ str_c(str_c(Family, "f_"), "g_", "s_", sep = ";"),
+                           Species == "s_" & Genus == "g_" & Family == "f_" ~ str_c(Order, "f_", "g_", "s_", sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(2)
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Species_Age_3Third_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Species_Age_3Third_cor_0.2_p0.05",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+
+```
+
+
+### Genus
+#### 1 week
+```{r}
+dat_edge <- read.table("../network/genus_by_age3/edge_list_1First_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/genus_by_age3/node_list_1First_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Genus != "g_" ~ str_c(str_remove(Genus, "g_"), sep = ";"),
+                           Genus == "g_" & Family != "f_" ~ str_c(Family, "g_", sep = ";"),
+                           Genus == "g_" & Family == "f_" ~ str_c(Order, "f_", "g_", sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(5) 
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Genus_Age_1First_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Genus_Age_1First_cor_0.2_p0.05",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+```
+
+
+#### 1-4 month
+```{r}
+dat_edge <- read.table("../network/genus_by_age3/edge_list_2Second_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/genus_by_age3/node_list_2Second_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Genus != "g_" ~ str_c(str_remove(Genus, "g_"), sep = ";"),
+                           Genus == "g_" & Family != "f_" ~ str_c(Family, "g_", sep = ";"),
+                           Genus == "g_" & Family == "f_" ~ str_c(Order, "f_", "g_", sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(1)
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Genus_Age_2Second_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Genus_Age_2Second_cor_0.2_p0.05.",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+
+```
+
+#### 5-12 month
+```{r}
+dat_edge <- read.table("../network/genus_by_age3/edge_list_3Third_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+dat_node <- read.table("../network/genus_by_age3/node_list_3Third_cor_0.2_p0.05.txt", header = TRUE,sep = "\t")
+
+dat_edge <- dat_edge %>% rename(correlation = weight)
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+network_dat <- data.frame(degree = degree(gg), 
+                          closeness = closeness(gg, normalized = TRUE), 
+                          betweenness = betweenness(gg, normalized = TRUE),
+                          neighborhood.connectivity = neighborhood.connectivity(gg)) %>% 
+  rownames_to_column(var = "name")
+dat_node <- dat_node %>% left_join(network_dat, by = "name") %>% 
+  mutate(`highest degree` = ifelse(degree == max(degree), "Y", "N")) |> 
+  mutate(label = case_when(Genus != "g_" ~ str_c(str_remove(Genus, "g_"), sep = ";"),
+                           Genus == "g_" & Family != "f_" ~ str_c(Family, "g_", sep = ";"),
+                           Genus == "g_" & Family == "f_" ~ str_c(Order, "f_", "g_", sep = ";")))
+
+gg <- tbl_graph(nodes = dat_node, edges = dat_edge, directed = F)
+
+for (lt in c("fr","kk","stress","circle")){
+  set.seed(2)
+  g <- ggraph(gg, layout = lt) +
+    geom_edge_link(aes(colour = col, linewidth = correlation), alpha = 0.7) +
+    geom_node_point(aes(size = degree),color = "black", shape = 21, fill = "gray70", alpha = 0.9) +
+    geom_node_label(aes(label = label, fill = `highest degree`), alpha = 0.8, size = 5, max.overlaps = Inf,
+                    repel = TRUE, label.r = unit(0, "lines")) + 
+    scale_color_manual(values = c("Y"="yellow", "N"='transparent'), aesthetics = "fill") +
+    scale_edge_color_manual(values = c("pos"="red", "neg"="blue"), name = "") + 
+    theme_graph()
+  
+  ggsave(filename = paste0("network_for_MS/Genus_Age_3Third_cor_0.2_p0.05",lt,".pdf"), plot = g,
+         device = cairo_pdf, width = 7, height = 5, dpi = 300)
+  
+  ggsave(filename = paste0("network_for_MS/Genus_Age_3Third_cor_0.2_p0.05",lt,".svg"), plot = g,
+         width = 7, height = 5, dpi = 300)
+}
+
+```
+
+
+
+
+
+## sessionInfo
+```{r}
+sessionInfo()
+```
+
+
+

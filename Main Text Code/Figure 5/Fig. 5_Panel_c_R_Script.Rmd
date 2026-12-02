@@ -1,0 +1,1029 @@
+---
+title: "build_script"
+output: html_document
+date: "2026-04-01"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## library
+
+```{r}
+library(readxl)
+library(rstatix)
+library(ggpubr)
+library(ggrepel)
+library(patchwork)
+library(Cairo)
+library(RColorBrewer)
+library(ComplexHeatmap)
+library(SQMtools)
+library(tidyverse)
+```
+
+## load mapping and files
+
+```{r}
+meta <- read_excel("MGX_MetaData (Liisa Veerus, 06.01.2026).xlsx")
+
+meta <- meta %>% 
+  mutate(group = case_when(!is.na(Comment) ~ "Control",
+                           Host == "Human" ~ "Human",
+                           Host == "Mouse" ~ "Mouse"))
+
+mfile <- read.table("01_fastq/md5.txt")
+names(mfile) <- c("md5","fname")
+mfile$SampleID <- str_extract(mfile$fname, "^([^_]+_){5}[^_]+")
+mfile$SampleID <- str_remove(mfile$SampleID, pattern = "_S[0-9]+.*$")
+mfile$dir <- ifelse(str_detect(mfile$fname, "R1_001"),"Fastq1","Fastq2")
+
+mfile <- mfile %>% pivot_wider(id_cols = SampleID, names_from = "dir", values_from = "fname")
+
+meta <- meta %>% left_join(mfile, by = c("MGX_File_ID" = "SampleID")) %>% 
+  rename(SampleID = MGX_File_ID) %>% 
+  mutate(SampleID = str_remove(SampleID, "GMCF_3704_"))
+
+meta2 <- read_csv("Veerus_NJ_Milk_MetaData_MGX.csv")
+
+meta_all <- meta %>% 
+  transmute(SampleID2=SampleID, RushID = RUSH_ID,Comment, group, Fastq1, Fastq2) %>% 
+  left_join(meta2, by = "RushID") %>% 
+  filter(group != "Mouse") %>% 
+  filter(!(SampleID2 %in% c("021_NEG1","022_NEG2")))
+
+save_plot_pair <- function(plot_object, figure_dir, stem, width = 9, height = 7, unit = "in",  dpi = 300) {
+  ggsave(
+    filename = file.path(figure_dir, paste0(stem, ".pdf")),
+    plot = plot_object, width = width, height = height, dpi = dpi, units = unit
+  )
+  ggsave(
+    filename = file.path(figure_dir, paste0(stem, ".svg")),
+    plot = plot_object, width = width, height = height, dpi = dpi, units = unit
+  )
+}
+
+```
+
+## KEGG QC
+```{r}
+kegg <- read.delim(
+  "run_sqm_human/05_sqm_HBM_co/results/12.05_sqm_HBM_co.kegg.funcover",
+  header = FALSE,
+  comment.char = "#",
+  quote = "",
+  check.names = FALSE,
+  stringsAsFactors = FALSE
+)
+
+names(kegg) <- c("KO", "Sample", "Copy_number", "Total_length", "Total_reads",
+                 "Total_bases", "RPKM", "Coverage", "TPM", "Distribution", "Name","Function")
+
+expected_rarefied_kos <- function(counts, n) {
+  total <- sum(counts)
+  n <- min(as.integer(n), total)
+  sum(phyper(0, counts, total - counts, n, lower.tail = FALSE))
+}
+
+summarize_sample <- function(x) {
+  reads <- x$Total_reads
+  total_reads <- sum(reads)
+  proportions <- reads / total_reads
+  f1 <- sum(reads == 1)
+  f2 <- sum(reads == 2)
+  observed <- nrow(x)
+  chao1 <- observed + if (f2 > 0) f1^2 / (2 * f2) else f1 * (f1 - 1) / 2
+
+  data.frame(
+    Sample = x$Sample[1],
+    Detected_KO = observed,
+    Sum_copy_number = sum(x$Copy_number),
+    KEGG_reads = total_reads,
+    KEGG_bases = sum(x$Total_bases),
+    TPM_sum = sum(x$TPM),
+    Median_KO_coverage = median(x$Coverage),
+    Q25_KO_coverage = unname(quantile(x$Coverage, 0.25)),
+    Fraction_KO_coverage_lt_0.1x = mean(x$Coverage < 0.1),
+    Fraction_KO_coverage_0.1_to_lt_1x = mean(x$Coverage >= 0.1 & x$Coverage < 1),
+    Fraction_KO_coverage_1_to_lt_5x = mean(x$Coverage >= 1 & x$Coverage < 5),
+    Fraction_KO_coverage_ge_5x = mean(x$Coverage >= 5),
+    Singleton_KO = f1,
+    Doubleton_KO = f2,
+    Singleton_fraction_of_KO = f1 / observed,
+    Goods_coverage = 1 - f1 / total_reads,
+    Chao1_KO = chao1,
+    Observed_over_Chao1 = observed / chao1,
+    Top10_read_fraction = sum(sort(proportions, decreasing = TRUE)[seq_len(min(10, observed))]),
+    Shannon_read_profile = -sum(proportions * log(proportions)),
+    Rarefaction_depth = min(rarefaction_depth, total_reads),
+    Expected_KO_at_3000_reads = expected_rarefied_kos(reads, rarefaction_depth),
+    stringsAsFactors = FALSE
+  )
+}
+
+rarefaction_depth <- 3000L
+low_kegg_reads_threshold <- 10000L
+low_goods_coverage_threshold <- 0.98
+high_fraction_below_1x_threshold <- 0.80
+low_chao_completeness_threshold <- 0.90
+
+blue <- "#2F6B9A"
+blue_dark <- "#183B56"
+blue_light <- "#A9C7DC"
+gold <- "#C7942F"
+gold_light <- "#E7D3A1"
+grey <- "#9AA1A8"
+grey_light <- "#E5E7E9"
+ink <- "#263238"
+
+## sample QC
+sample_list <- split(kegg, kegg$Sample)
+sample_qc <- do.call(rbind, lapply(sample_list, summarize_sample))
+rownames(sample_qc) <- NULL
+
+sample_qc$Flag_low_KEGG_reads <- sample_qc$KEGG_reads < low_kegg_reads_threshold
+sample_qc$Flag_low_Goods_coverage <-
+  sample_qc$Goods_coverage < low_goods_coverage_threshold
+sample_qc$Flag_high_fraction_below_1x <-
+  (sample_qc$Fraction_KO_coverage_lt_0.1x +
+     sample_qc$Fraction_KO_coverage_0.1_to_lt_1x) >=
+  high_fraction_below_1x_threshold
+sample_qc$Flag_low_Chao_completeness <-
+  sample_qc$Observed_over_Chao1 < low_chao_completeness_threshold
+sample_qc$Review_flag_count <- rowSums(sample_qc[c(
+  "Flag_low_KEGG_reads", "Flag_low_Goods_coverage",
+  "Flag_high_fraction_below_1x", "Flag_low_Chao_completeness"
+)])
+
+sample_qc$Diagnostic_status <- ifelse(
+  sample_qc$Review_flag_count >= 2, "Two or more flags",
+  ifelse(sample_qc$Review_flag_count == 1, "One flag", "NO flag")
+)
+
+sample_qc <- sample_qc[order(sample_qc$KEGG_reads), ]
+
+g_depth <- ggplot(sample_qc, aes(x = KEGG_reads, y = Detected_KO)) +
+  geom_point(aes(shape = Diagnostic_status),size = 3, alpha = 0.9) +
+  geom_smooth(method = "lm", formula = y ~ log10(x), se = TRUE, linewidth = 0.8) + 
+  geom_label_repel(data = sample_qc, aes(label = Sample), size = 2) + 
+  scale_shape_manual(values = c("Two or more flags" = 17,"One flag" = 1,"NO flag" = 16)) + 
+  scale_x_log10(labels = scales::label_number(big.mark = ",")) +
+  labs(
+    title = "Detected KOs versus KEGG-assigned reads",
+    x = "KEGG-assigned reads (log10 scale)",
+    y = "Detected KEGG orthologs")
+
+save_plot_pair(g_depth,figure_dir = "result/sqm" , "sample_KOreads_depth", width = 9, height = 7)
+
+## KO prevalence
+ko_prevalence <- aggregate(Sample ~ KO, data = kegg, FUN = length)
+names(ko_prevalence)[2] <- "Samples_detected"
+ko_metadata <- kegg[!duplicated(kegg$KO), c("KO", "Name", "Function")]
+ko_prevalence <- merge(ko_prevalence, ko_metadata, by = "KO", all.x = TRUE)
+ko_prevalence$Prevalence_fraction <- ko_prevalence$Samples_detected / nrow(sample_qc)
+ko_prevalence <- ko_prevalence[order(-ko_prevalence$Samples_detected, ko_prevalence$KO), ]
+
+
+prevalence_counts <- as.data.frame(table(ko_prevalence$Samples_detected))
+names(prevalence_counts) <- c("Samples_detected", "KO_count")
+prevalence_counts$Samples_detected <- as.integer(as.character(prevalence_counts$Samples_detected))
+p_prevalence <- ggplot(prevalence_counts, aes(x = Samples_detected, y = KO_count)) +
+  geom_col(fill = blue, color = blue_dark, linewidth = 0.2, width = 0.85) +
+  geom_vline(xintercept = 0.20 * nrow(sample_qc), color = gold,
+             linetype = "dashed", linewidth = 0.7) +
+  geom_vline(xintercept = 0.50 * nrow(sample_qc), color = grey,
+             linetype = "dotted", linewidth = 0.7) +
+  labs(
+    title = "KEGG ortholog prevalence across all samples",
+    subtitle = sprintf("All %s detected KOs; dashed and dotted lines mark 20%% and 50%% prevalence", scales::comma(nrow(ko_prevalence))),
+    x = "Number of samples detecting the KO",
+    y = "Number of KEGG orthologs"
+  ) 
+
+save_plot_pair(p_prevalence,figure_dir = "result/sqm" , "KO_prevalence_all")
+
+## KO coverage
+coverage_long <- pivot_longer(sample_qc |> dplyr::select(Sample, starts_with("Fraction_KO_coverage")), 
+                              cols = starts_with("Fraction_KO_coverage"),
+                              names_to = "Coverage_band", values_to = "Fraction") |> 
+  mutate(Coverage_band = case_when(Coverage_band == "Fraction_KO_coverage_lt_0.1x" ~ "<0.1x",
+                                   Coverage_band == "Fraction_KO_coverage_0.1_to_lt_1x" ~ "0.1 to <1x",
+                                   Coverage_band == "Fraction_KO_coverage_1_to_lt_5x" ~ "1 to <5x",
+                                   Coverage_band == "Fraction_KO_coverage_ge_5x" ~ ">=5x"))
+
+coverage_long$Sample <- factor(
+  coverage_long$Sample,
+  levels = sample_qc$Sample[order(
+    sample_qc$Fraction_KO_coverage_ge_5x,
+    sample_qc$Fraction_KO_coverage_1_to_lt_5x,
+    decreasing = FALSE)]
+)
+
+coverage_long$Coverage_band <- factor(
+  coverage_long$Coverage_band,
+  levels = c("<0.1x", "0.1 to <1x", "1 to <5x", ">=5x")
+)
+
+label_colors <- case_when(levels(coverage_long$Sample) %in% (sample_qc |> filter(Diagnostic_status == "Two or more flags") |> pull(Sample)) ~ "red", 
+                          levels(coverage_long$Sample) %in% (sample_qc |> filter(Diagnostic_status == "One flag") |> pull(Sample)) ~ "orange", 
+                          levels(coverage_long$Sample) %in% (sample_qc |> filter(Diagnostic_status == "NO flag") |> pull(Sample)) ~ "black")
+
+g_coverage <- ggplot(coverage_long, aes(x = Fraction, y = Sample, fill = Coverage_band)) +
+  geom_col(width = 0.78, color = "white", linewidth = 0.15) +
+  scale_x_continuous(labels = scales::label_percent(), expand = c(0, 0)) +
+  scale_fill_manual(values = c(
+    "<0.1x" = gold,
+    "0.1 to <1x" = blue_light,
+    "1 to <5x" = blue,
+    ">=5x" = blue_dark
+  )) +
+  labs(
+    title = "Coverage of detected KOs",
+    x = "Fraction of detected KOs",
+    y = NULL,
+    caption = "red: Tow or more flags; orange: One flag; black: no flag") + 
+  theme(axis.text.y = element_text(color = label_colors))
+
+save_plot_pair(g_coverage,figure_dir = "result/sqm" , "KO_Coverage_sample")
+
+## QC cut off
+main_sample_depth_threshold <- 10000L
+main_read_support_threshold <- 10L
+main_coverage_threshold <- 1
+main_prevalence_threshold <- 0.20
+
+main_samples <- sample_qc$Sample[sample_qc$KEGG_reads >= main_sample_depth_threshold]
+main_minimum_samples <- ceiling(length(main_samples) * main_prevalence_threshold)
+
+main_data <- kegg[kegg$Sample %in% main_samples, ]
+
+main_data$Reliable_detection <- with(main_data,
+                                     Total_reads >= main_read_support_threshold &
+                                       Coverage >= main_coverage_threshold
+)
+
+summarize_main_ko <- function(x) {
+  reliable <- x[x$Reliable_detection, ]
+  data.frame(
+    KO = x$KO[1],
+    Name = x$Name[1],
+    Function = x$Function[1],
+    Eligible_samples = length(main_samples),
+    Minimum_reliable_samples = main_minimum_samples,
+    Reliable_samples = length(unique(reliable$Sample)),
+    Reliable_prevalence = length(unique(reliable$Sample)) / length(main_samples),
+    Observed_samples_any_read = length(unique(x$Sample)),
+    Observed_prevalence = length(unique(x$Sample)) / length(main_samples),
+    Total_reads_all_eligible = sum(x$Total_reads),
+    Total_bases_all_eligible = sum(x$Total_bases),
+    Mean_TPM_all_eligible = sum(x$TPM) / length(main_samples),
+    Median_TPM_observed = median(x$TPM),
+    Median_coverage_observed = median(x$Coverage),
+    Median_coverage_reliable = if (nrow(reliable) > 0) median(reliable$Coverage) else NA_real_,
+    Maximum_coverage = max(x$Coverage),
+    Total_copy_number_all_eligible = sum(x$Copy_number),
+    Reliable_sample_IDs = paste(sort(unique(reliable$Sample)), collapse = ";"),
+    stringsAsFactors = FALSE
+  )
+}
+
+main_ko_table <- do.call(
+  rbind,
+  lapply(split(main_data, main_data$KO), summarize_main_ko)
+)
+rownames(main_ko_table) <- NULL
+main_ko_table <- main_ko_table[main_ko_table$Reliable_samples >= main_minimum_samples,]
+main_ko_table <- main_ko_table[
+  order(
+    -main_ko_table$Reliable_samples,
+    -main_ko_table$Total_reads_all_eligible,
+    main_ko_table$KO
+  ),
+]
+
+write.table(sample_qc,
+  file = paste0("result/sqm/sample_kegg_qc.tsv"),
+  sep = "\t", quote = FALSE, row.names = FALSE, na = "NA"
+)
+
+write.table(
+  ko_prevalence,
+  file = paste0("result/sqm/ko_prevalence.tsv"),
+  sep = "\t", quote = FALSE, row.names = FALSE, na = "NA"
+)
+
+write.table(
+  main_ko_table,
+  file =  paste0("result/sqm/main_filtered_ko_table.tsv"),
+  sep = "\t", quote = FALSE, row.names = FALSE, na = "NA"
+)
+```
+
+## summarize sample
+```{r}
+sample_qc |> 
+  summarise(
+    across(
+      c("Detected_KO", "KEGG_reads"),
+      list(
+        mean = ~ mean(.x, na.rm = TRUE),
+        se = ~ sd(.x, na.rm = TRUE) / sqrt(sum(!is.na(.x)))
+      )
+    )
+  )
+
+
+
+```
+
+
+
+
+## Load SqueezeMeta
+
+```{r }
+project <- loadSQM("run_sqm_human/05_sqm_HBM_co", load_sequences = FALSE)
+
+``` 
+
+### summarize sample taxa
+```{r}
+## reads
+print("reads")
+mean(project$total_reads)
+sd(project$total_reads) / sqrt(length(project$total_reads))
+
+## KO
+print("KO")
+ko <- project$functions$KEGG$abund |> as.data.frame()
+
+ko_summary <- ko %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(.x > 0, na.rm = TRUE)
+    )
+  ) %>%
+  unlist()
+
+mean(ko_summary)
+sd(ko_summary) / sqrt(length(ko_summary))
+
+
+## taxa
+print("taxa")
+species <- project$taxa$species$abund |> as.data.frame()
+
+taxa_summary <- species %>%
+  summarise(
+    across(
+      everything(),
+      ~ sum(.x > 0, na.rm = TRUE)
+    )
+  ) %>%
+  unlist()
+
+mean(taxa_summary)
+sd(taxa_summary) / sqrt(length(taxa_summary))
+
+```
+
+
+### subset 
+```{r}
+# Low-depth samples excluded before every downstream summary and plot.
+excluded_samples <- sample_qc |> filter(KEGG_reads <main_sample_depth_threshold) |> pull(Sample)
+main_samples <- sample_qc$Sample[sample_qc$KEGG_reads >= main_sample_depth_threshold]
+
+project <- subsetSamples(
+  project,
+  samples = setdiff(project$misc$samples, excluded_samples),
+  remove_missing = TRUE
+)
+
+# subset only urea related KO
+sub_project <- subsetFun(
+  project,
+  fun = "urea",
+  rescale_tpm = FALSE,
+  rescale_copy_number = FALSE,
+  trusted_functions_only = TRUE,
+  ignore_unclassified_functions = TRUE
+)
+
+
+dat_anno <- data.frame(anno = sub_project$misc$KEGG_names, 
+                       KO = names(sub_project$misc$KEGG_names))
+urea_ko <- dat_anno |> filter(KO %in% rownames(sub_project$functions$KEGG$copy_number)) |> 
+  filter(str_detect(anno, "urea")) |> pull(KO)
+  
+urea_ko_reliable <- intersect(urea_ko, main_ko_table$KO)
+```
+
+### which bacteria (genera, species) have the urease gene
+```{r}
+dat_tmp <- sub_project$functions$KEGG$tpm
+
+dat_ <- as.data.frame(dat_tmp) %>% rownames_to_column(var = "KO") %>% 
+  left_join(dat_anno, by = "KO") %>% 
+  filter(str_detect(anno, "urea"))
+
+write.csv(dat_ %>% select(KO, anno, everything()), 
+          file = "result/sqm/Urea_related_KO_TPM.csv")
+
+dat_g <- sub_project$taxa$genus$percent
+dat_g <- dat_g %>% as.data.frame() 
+dat_g <- cbind(dat_g, Mean = rowMeans(dat_g))
+
+write.csv(dat_g %>% rownames_to_column(var = "Genus") %>% 
+            select(Genus, Mean, everything()) %>% 
+            arrange(desc(Mean)), 
+          file = "result/sqm/Urea_related_Genus.csv")
+
+dat_s <- sub_project$taxa$species$percent
+dat_s <- dat_s %>% as.data.frame() 
+dat_s <- cbind(dat_s, Mean = rowMeans(dat_s))
+
+write.csv(dat_s %>% rownames_to_column(var = "Species") %>% 
+            select(Species, Mean, everything()) %>% 
+            arrange(desc(Mean)), 
+          file = "result/sqm/Urea_related_Species.csv")
+
+```
+
+### possible contaminant taxa
+```{r}
+# contaminant detected by decontam with Kraken data
+# not by taxa from sqm, which maybe not reliable
+#"Escherichia coli","Pseudomonas aeruginosa","Delftia lacustris","Delftia tsuruhatensis"
+project$misc$tax_names_long$species[str_detect(project$misc$tax_names_long$species, "Escherichia|Pseudomonas|Delftia")]
+
+Candidate_sp <- c(
+  "Escherichia coli", "Pseudomonas aeruginosa",
+  "Delftia sp.", "Unclassified Delftia"
+)
+
+palette <- c(
+  "Escherichia coli" = "#1b9e77",
+  "Pseudomonas aeruginosa" = "#d95f02",
+  "Delftia sp." = "#7570b3",
+  "Unclassified Delftia" = "#e7298a"
+)
+
+abund <- project$taxa$species$abund
+percent <- project$taxa$species$percent
+
+long1 <- abund |> as.data.frame() |> 
+  rownames_to_column("SQM_species") |> 
+  filter(SQM_species %in% Candidate_sp) |> 
+  pivot_longer(-SQM_species, names_to = "Sample", values_to = "Abundance")
+  
+long2 <- percent |> as.data.frame() |> 
+  rownames_to_column("SQM_species") |> 
+  filter(SQM_species %in% Candidate_sp) |> 
+  pivot_longer(-SQM_species, names_to = "Sample", values_to = "Percent")  
+
+long <- left_join(long1, long2, by = c("SQM_species", "Sample")) |> 
+  mutate(Candidate_taxon = SQM_species)
+
+p_percent <- ggplot(long, aes(x = Sample, y = Percent, fill = Candidate_taxon)) +
+  geom_col(width = 0.82, color = "grey25", linewidth = 0.15) +
+  scale_fill_manual(values = palette, drop = TRUE) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(
+    x = "", y = "Relative abundance (%)", fill = "Candidate taxon",
+    title = "Candidate contaminant taxa across 32 retained samples in full data"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "top"
+  )
+
+save_plot_pair(p_percent,figure_dir = "result/sqm" , "contaminatnt_percent_in_all_data")
+
+p_log_reads <- ggplot(long, aes(x = Sample, y = Candidate_taxon, fill = log10(Abundance + 1))) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_gradientn(
+    colors = c("#c7e9b4", "#7fcdbb", "#41b6c4", "#2c7fb8", "#253494"),
+    name = "log10(reads + 1)"
+  ) +
+  labs(
+    x = "", y = "",
+    title = "Mapped-read support for candidate contaminant taxa in full data",
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "top"
+  )
+
+save_plot_pair(p_log_reads,figure_dir = "result/sqm" , "contaminatnt_read_heatmap_in_all_data")
+
+## only "Pseudomonas aeruginosa" and "Unclassified Delftia" in urea related taxa
+
+abund <- sub_project$taxa$species$abund
+percent <- sub_project$taxa$species$percent
+
+long1 <- abund |> as.data.frame() |> 
+  rownames_to_column("SQM_species") |> 
+  filter(SQM_species %in% Candidate_sp) |> 
+  pivot_longer(-SQM_species, names_to = "Sample", values_to = "Abundance")
+  
+long2 <- percent |> as.data.frame() |> 
+  rownames_to_column("SQM_species") |> 
+  filter(SQM_species %in% Candidate_sp) |> 
+  pivot_longer(-SQM_species, names_to = "Sample", values_to = "Percent")  
+
+long_sub <- left_join(long1, long2, by = c("SQM_species", "Sample")) |> 
+  mutate(Candidate_taxon = SQM_species)
+
+p_percent <- ggplot(long_sub, aes(x = Sample, y = Percent, fill = Candidate_taxon)) +
+  geom_col(width = 0.82, color = "grey25", linewidth = 0.15) +
+  scale_fill_manual(values = palette, drop = FALSE) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(
+    x = "", y = "Relative abundance (%)", fill = "Candidate taxon",
+    title = "Candidate contaminant taxa across 32 retained samples in urea related taxa"
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "top"
+  )
+
+save_plot_pair(p_percent,figure_dir = "result/sqm" , "contaminatnt_percent_in_urea_data")
+
+p_log_reads <- ggplot(long, aes(x = Sample, y = Candidate_taxon, fill = log10(Abundance + 1))) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_gradientn(
+    colors = c("#c7e9b4", "#7fcdbb", "#41b6c4", "#2c7fb8", "#253494"),
+    name = "log10(reads + 1)"
+  ) +
+  labs(
+    x = "", y = "",
+    title = "Mapped-read support for candidate contaminant taxa in urea related taxa",
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5),
+    legend.position = "top"
+  )
+
+save_plot_pair(p_log_reads,figure_dir = "result/sqm" , "contaminatnt_read_heatmap_in_urea_data")
+
+```
+
+### plot heatmap KEGG by sample
+```{r}
+dat_tmp <- sub_project$functions$KEGG$tpm
+dat_anno <- data.frame(anno = sub_project$misc$KEGG_names, 
+                       KO = names(sub_project$misc$KEGG_names))
+
+plot_KO_Sample_heatmap <- function(dat_){
+  mat <- dat_ %>% select(-anno) %>% column_to_rownames(var = "KO") %>% as.matrix()
+  
+  mat_break <- quantile(mat, c(0.0, 0.25 ,0.5, 0.75, 1)) %>% round(., digits = 0)
+  mat_break_label <- mat_break
+  mat_col_fun <- circlize::colorRamp2(mat_break, 
+                                      # c("#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                      c("#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+  
+  df_row_name_label = structure(str_c(dat_$KO," ",dat_$anno), names = dat_$KO)
+  p1 = Heatmap(mat, 
+               show_heatmap_legend = FALSE,
+               col = mat_col_fun, 
+               cluster_columns = TRUE,
+               show_column_names = TRUE,
+               column_names_gp = gpar(fontsize = 8),
+               column_dend_height = unit(15, "mm"),
+               cluster_rows = TRUE,
+               row_names_gp = gpar(fontsize = 8),
+               row_labels = df_row_name_label,
+               row_dend_width = unit(15, "mm"),
+               row_names_max_width = max_text_width(df_row_name_label, gp = gpar(fontsize = 8)),
+               height = unit(6, "mm")*dim(mat)[1],
+               width = unit(6, "mm")*dim(mat)[2]
+  )
+  lgd1 = Legend(col_fun = mat_col_fun, title = "TPM", 
+                at = mat_break,                 
+                labels = mat_break, 
+                title_position = "topleft",
+                labels_gp = gpar(fontsize = 8, fontface = "bold"), 
+                title_gp = gpar(fontsize = 8, fontface = "bold"))
+  pd = packLegend(list = list(lgd1), direction = "vertical")  
+  p <-  draw(p1, annotation_legend_side = "left", annotation_legend_list = pd)
+  p
+}
+
+dat_ <- as.data.frame(dat_tmp) %>% rownames_to_column(var = "KO") %>% 
+  left_join(dat_anno, by = "KO") %>% 
+  filter(str_detect(anno, "urea"))
+
+p <- plot_KO_Sample_heatmap(dat_)
+
+CairoSVG(file = paste0("result/sqm/Urea_related_KO_by_sample.svg"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4, 
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off() 
+
+pdf(file = paste0("result/sqm/Urea_related_KO_by_sample.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off()
+
+dat_main <- dat_ |> filter(KO %in% urea_ko_reliable)
+
+p_main <- plot_KO_Sample_heatmap(dat_main)
+
+CairoSVG(file = paste0("result/sqm/Urea_related_reliable_KO_by_sample.svg"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4, 
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p_main)
+dev.off() 
+
+pdf(file = paste0("result/sqm/Urea_related_reliable_KO_by_sample.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p_main)
+dev.off()
+
+
+```
+
+### Contribution with contig taxa
+```{r}
+summarize_KO_Taxa_contribution_by_sample <- function(sub_project, tax_rank = "genus"){
+  # tax_rank: "genus","species"
+  dat_all <- lapply(sub_project$misc$samples, function(sample_id){
+    temp_project <- subsetSamples(
+      sub_project, samples = sample_id, remove_missing = TRUE)
+    
+    orf_tpm <- temp_project$orfs$tpm %>% as.data.frame()
+    names(orf_tpm) <- "tpm"
+    orf_tpm <- orf_tpm %>% 
+      rownames_to_column(var = "id")
+    
+    orf_ab <- temp_project$orfs$abund %>% as.data.frame()
+    names(orf_ab) <- "abundance"
+    orf_ab <- orf_ab %>% 
+      rownames_to_column(var = "id")
+    
+    orf_table <- temp_project$orfs$table %>% as.data.frame() %>% 
+      rownames_to_column(var = "id") %>% 
+      rename(contig_id = `Contig ID`)
+    
+    contig_taxa <- temp_project$contigs$tax %>% as.data.frame() %>% 
+      rownames_to_column(var = "contig_id")
+    if(tax_rank == "species"){
+      contig_taxa <- contig_taxa |> 
+        mutate(taxa = str_c(superkingdom,phylum,class,order,family,genus,species,sep = ";")) %>% 
+        select(contig_id, taxa)
+    }else if(tax_rank == "genus"){
+      contig_taxa <- contig_taxa |> 
+        mutate(taxa = str_c(superkingdom,phylum,class,order,family,genus,sep = ";")) %>% 
+        select(contig_id, taxa)
+    }
+    
+    orf_table <- orf_table %>% left_join(contig_taxa, by = "contig_id")  %>% 
+      transmute(id, contig_id, taxa, Kegg_id =  str_remove(`KEGG ID`, "\\*$"))
+    
+    dat_ <- inner_join(orf_tpm, orf_ab, by = "id") %>% 
+      left_join(orf_table, by = "id") 
+    
+    dat_sum <- dat_ %>% filter(str_detect(Kegg_id,"^K")) %>% 
+      group_by(Kegg_id, taxa) %>% 
+      summarise(abundance = sum(abundance)) %>% ungroup()
+    
+    dat_sum2 <- dat_sum %>% 
+      pivot_wider(id_cols = taxa, names_from = Kegg_id, values_from = abundance) %>% 
+      column_to_rownames(var = "taxa")
+    
+    dat_sum3 <- dat_sum2[rowSums(dat_sum2, na.rm = TRUE)>0,]
+    
+    dat_sum4 <- sweep(dat_sum3, 2, colSums(dat_sum3, na.rm = TRUE), '/')
+    
+    res <- dat_sum4 %>% rownames_to_column(var = "taxa") %>% 
+      pivot_longer(cols = -taxa, names_to = "Kegg_id", values_to = "Proportion") %>% 
+      mutate(SampleID = sample_id) %>% 
+      left_join(dat_sum, by = c("Kegg_id","taxa"))
+    res
+  }) %>% do.call(rbind, .)
+  dat_all
+}
+
+KO_contribution_dat <- function(dat_all, dat_anno, sub_project, ab_cutoff = 50, tax_rank = "genus"){
+  dat_mean_p <- dat_all %>% 
+    group_by(taxa, Kegg_id) %>% 
+    summarise(Proportion = mean(Proportion, na.rm = TRUE))
+  dat_sum_ab <- dat_all %>% 
+    group_by(taxa, Kegg_id) %>% 
+    summarise(abundance = sum(abundance, na.rm = TRUE))
+  dat_sum_ab2 <- dat_all %>% 
+    group_by(Kegg_id) %>% 
+    summarise(abundance = sum(abundance, na.rm = TRUE)) %>% 
+    left_join(dat_anno, by = "Kegg_id")
+  dat_sum_ab3 <- dat_all %>% 
+    group_by(taxa) %>% 
+    summarise(abundance = sum(abundance, na.rm = TRUE))
+  top_taxa <- dat_sum_ab3 %>% filter(abundance > ab_cutoff)
+  
+  if(tax_rank == "species"){
+    top_taxa <- cbind(top_taxa,
+                      as.data.frame(str_split_fixed(top_taxa$taxa, ";", n = 7)))
+    top_taxa <- top_taxa %>% 
+      mutate(name = str_replace(V7, " ","_")) %>% 
+      select(taxa, name, abundance)
+    tax_percent <- sub_project$taxa$species$percent 
+  }else if(tax_rank == "genus"){
+    top_taxa <- cbind(top_taxa,
+                      as.data.frame(str_split_fixed(top_taxa$taxa, ";", n = 6)))
+    top_taxa <- top_taxa %>% 
+      mutate(name = str_replace(V6, " ","_")) %>% 
+      select(taxa, name, abundance)
+    tax_percent <- sub_project$taxa$genus$percent 
+  }
+  tax_percent_mean <- data.frame(G1 = rownames(tax_percent),
+                                   percent = rowMeans(tax_percent)) %>% 
+    mutate(name = str_replace(G1, " ","_")) %>% select(-G1)
+  top_taxa <- top_taxa %>% left_join(tax_percent_mean, by = "name")
+  list(dat_mean_p, dat_sum_ab2, top_taxa)
+}
+
+plot_KO_contribution <- function(dat_mean_p, dat_sum_ab2, top_taxa, figure_dir, stem){
+  
+  mat_break <- quantile(dat_mean_p$Proportion*100, c(0.01, 0.25 ,0.5, 0.75, 0.99), na.rm = TRUE) %>% 
+    round(., digits = 1)
+  mat_break_label <- mat_break
+  # mat_col_fun <- circlize::colorRamp2(mat_break, 
+  #                                     # c("#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+  #                                     c("#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+  
+  mat_col_fun2 <- circlize::colorRamp2(c(0, mat_break), 
+                                       # c("grey70", "#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                       c("grey70","#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+  
+  lgd1 = Legend(col_fun = mat_col_fun2, title = "% contribution", 
+                at = mat_break,                 
+                labels = mat_break, 
+                title_position = "topleft",
+                labels_gp = gpar(fontsize = 8, fontface = "bold"), 
+                title_gp = gpar(fontsize = 8, fontface = "bold"))
+  pd = packLegend(list = list(lgd1), direction = "vertical")  
+  
+  ## Row taxa
+  dat_mean_p_h <- dat_mean_p %>%
+    left_join(top_taxa, by = "taxa") %>%
+    filter(!is.na(name)) %>% ungroup() %>%
+    select(-c(taxa,abundance)) %>%
+    pivot_wider(id_cols = name, names_from = Kegg_id, values_from = Proportion)
+  
+  na_id <- which(colSums(is.na(dat_mean_p_h))==nrow(dat_mean_p_h)) %>% names()
+  
+  mat <- dat_mean_p_h %>% select(-name) %>% select(-all_of(na_id)) %>% as.matrix()
+  rownames(mat) <- dat_mean_p_h$name
+  mat <- mat*100
+  mat[is.na(mat)] <- 0
+  
+  dat_col <- dat_sum_ab2 %>% filter(!(Kegg_id %in% na_id))
+  column_ha = columnAnnotation(abundance = anno_barplot(dat_col$abundance,
+                                                        which = "column"),
+                               annotation_name_gp = gpar(fontsize = 8))
+  
+  row_ha = rowAnnotation(percent = anno_barplot(top_taxa$percent,
+                                                which = "row"),
+                         annotation_name_gp = gpar(fontsize = 8))
+  
+  p2 <- Heatmap(mat,
+                show_heatmap_legend = FALSE,
+                col = mat_col_fun2,
+                cluster_columns = TRUE,
+                show_column_names = TRUE,
+                column_names_gp = gpar(fontsize = 8),
+                column_dend_height = unit(20, "mm"),
+                cluster_rows = TRUE,
+                row_names_gp = gpar(fontsize = 8),
+                row_dend_width = unit(20, "mm"),
+                row_names_max_width = max_text_width(rownames(mat), gp = gpar(fontsize = 8)),
+                top_annotation = column_ha,
+                right_annotation = row_ha,
+                height = unit(6, "mm")*dim(mat)[1],
+                width = unit(6, "mm")*dim(mat)[2]
+  )
+  
+  p = draw(p2, annotation_legend_side = "left", annotation_legend_list = pd)
+  
+  CairoSVG(file = file.path(figure_dir, paste0(stem, ".svg")),
+           width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+           height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+  draw(p)
+  dev.off()
+  
+  pdf(file = file.path(figure_dir, paste0(stem, ".pdf")),
+      width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+      height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+  draw(p)
+  dev.off()
+
+}
+
+############ All urea genus
+dat_all <- summarize_KO_Taxa_contribution_by_sample(sub_project,tax_rank = "genus")
+
+dat_anno <- data.frame(anno = sub_project$misc$KEGG_names, 
+                       Kegg_id = names(sub_project$misc$KEGG_names))
+
+
+dat_all <- dat_all |> filter(Kegg_id %in% urea_ko)
+
+res <- KO_contribution_dat(dat_all = dat_all, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "genus")
+
+plot_KO_contribution(res[[1]], res[[2]], res[[3]], figure_dir="result/sqm", stem="KO_genus_contribution")
+
+## only reliable KO
+
+dat_all_main <- dat_all |> filter(Kegg_id %in% urea_ko_reliable)
+
+res_main <- KO_contribution_dat(dat_all = dat_all_main, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "genus")
+
+plot_KO_contribution(res_main[[1]], res_main[[2]], res_main[[3]], figure_dir="result/sqm", stem="KO_reliable_genus_contribution")
+
+############ All urea species
+dat_all_s <- summarize_KO_Taxa_contribution_by_sample(sub_project,tax_rank = "species")
+
+dat_all_s <- dat_all_s |> filter(Kegg_id %in% urea_ko)
+
+res_s <- KO_contribution_dat(dat_all = dat_all_s, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "species")
+
+plot_KO_contribution(res_s[[1]], res_s[[2]], res_s[[3]], figure_dir="result/sqm", stem="KO_species_contribution")
+
+## only reliable KO
+
+dat_all_s_main <- dat_all_s |> filter(Kegg_id %in% urea_ko_reliable)
+
+res_s_main <- KO_contribution_dat(dat_all = dat_all_s_main, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "species")
+
+plot_KO_contribution(res_s_main[[1]], res_s_main[[2]], res_s_main[[3]], figure_dir="result/sqm", stem="KO_reliable_species_contribution")
+
+```
+
+### Remove "Pseudomonas aeruginosa","Delftia"
+```{r}
+sub_project_decontam <- subsetTax(
+  sub_project,
+  rank = "genus",
+  tax = sub_project$misc$tax_names_long$genus[!str_detect(sub_project$misc$tax_names_long$genus, "Delftia")] |> str_remove_all(".*g_") |> unique(),
+  rescale_tpm = FALSE,
+  rescale_copy_number = FALSE,
+  trusted_functions_only = TRUE,
+  ignore_unclassified_functions = TRUE
+)
+
+sub_project_decontam <- subsetTax(
+  sub_project_decontam,
+  rank = "species",
+  tax = sub_project_decontam$misc$tax_names_long$species[!str_detect(sub_project_decontam$misc$tax_names_long$species, "Pseudomonas aeruginosa")] |> str_remove_all(".*s_") |> unique(),
+  rescale_tpm = FALSE,
+  rescale_copy_number = FALSE,
+  trusted_functions_only = TRUE,
+  ignore_unclassified_functions = TRUE
+)
+
+```
+
+
+#### plot heatmap KEGG by sample decontam
+```{r}
+dat_tmp <- sub_project_decontam$functions$KEGG$tpm
+dat_anno <- data.frame(anno = sub_project_decontam$misc$KEGG_names, 
+                       KO = names(sub_project_decontam$misc$KEGG_names))
+
+plot_KO_Sample_heatmap <- function(dat_){
+  mat <- dat_ %>% select(-anno) %>% column_to_rownames(var = "KO") %>% as.matrix()
+  
+  mat_break <- quantile(mat, c(0.0, 0.25 ,0.5, 0.75, 1)) %>% round(., digits = 0)
+  mat_break_label <- mat_break
+  mat_col_fun <- circlize::colorRamp2(mat_break, 
+                                      # c("#253494","#2c7fb8","#41b6c4", "#7fcdbb", "#c7e9b4"))
+                                      c("#c7e9b4","#7fcdbb","#41b6c4","#2c7fb8","#253494"))
+  
+  df_row_name_label = structure(str_c(dat_$KO," ",dat_$anno), names = dat_$KO)
+  p1 = Heatmap(mat, 
+               show_heatmap_legend = FALSE,
+               col = mat_col_fun, 
+               cluster_columns = TRUE,
+               show_column_names = TRUE,
+               column_names_gp = gpar(fontsize = 8),
+               column_dend_height = unit(15, "mm"),
+               cluster_rows = TRUE,
+               row_names_gp = gpar(fontsize = 8),
+               row_labels = df_row_name_label,
+               row_dend_width = unit(15, "mm"),
+               row_names_max_width = max_text_width(df_row_name_label, gp = gpar(fontsize = 8)),
+               height = unit(6, "mm")*dim(mat)[1],
+               width = unit(6, "mm")*dim(mat)[2]
+  )
+  lgd1 = Legend(col_fun = mat_col_fun, title = "TPM", 
+                at = mat_break,                 
+                labels = mat_break, 
+                title_position = "topleft",
+                labels_gp = gpar(fontsize = 8, fontface = "bold"), 
+                title_gp = gpar(fontsize = 8, fontface = "bold"))
+  pd = packLegend(list = list(lgd1), direction = "vertical")  
+  p <-  draw(p1, annotation_legend_side = "left", annotation_legend_list = pd)
+  p
+}
+
+dat_ <- as.data.frame(dat_tmp) %>% rownames_to_column(var = "KO") %>% 
+  left_join(dat_anno, by = "KO") %>% 
+  filter(str_detect(anno, "urea"))
+
+p <- plot_KO_Sample_heatmap(dat_)
+
+CairoSVG(file = paste0("result/sqm/Urea_related_KO_by_sample_decontam.svg"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4, 
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off() 
+
+pdf(file = paste0("result/sqm/Urea_related_KO_by_sample_decontam.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p)
+dev.off()
+
+dat_main <- dat_ |> filter(KO %in% urea_ko_reliable)
+
+p_main <- plot_KO_Sample_heatmap(dat_main)
+
+CairoSVG(file = paste0("result/sqm/Urea_related_reliable_KO_by_sample_decontam.svg"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4, 
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p_main)
+dev.off() 
+
+pdf(file = paste0("result/sqm/Urea_related_reliable_KO_by_sample_decontam.pdf"),
+    width = ComplexHeatmap:::width(p) %>% as.numeric()/25.4,
+    height = ComplexHeatmap:::height(p) %>% as.numeric()/25.4, useDingbats = F)
+draw(p_main)
+dev.off()
+
+
+```
+
+#### Contribution with decontam taxa
+```{r}
+############ All urea genus
+dat_all <- summarize_KO_Taxa_contribution_by_sample(sub_project_decontam,tax_rank = "genus")
+
+dat_anno <- data.frame(anno = sub_project_decontam$misc$KEGG_names, 
+                       Kegg_id = names(sub_project_decontam$misc$KEGG_names))
+
+
+dat_all <- dat_all |> filter(Kegg_id %in% urea_ko)
+
+res <- KO_contribution_dat(dat_all = dat_all, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "genus")
+
+plot_KO_contribution(res[[1]], res[[2]], res[[3]], figure_dir="result/sqm", stem="KO_genus_contribution_decontam")
+
+## only reliable KO
+
+dat_all_main <- dat_all |> filter(Kegg_id %in% urea_ko_reliable)
+
+res_main <- KO_contribution_dat(dat_all = dat_all_main, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "genus")
+
+plot_KO_contribution(res_main[[1]], res_main[[2]], res_main[[3]], figure_dir="result/sqm", stem="KO_reliable_genus_contribution_decontam")
+
+############ All urea species
+dat_all_s <- summarize_KO_Taxa_contribution_by_sample(sub_project_decontam,tax_rank = "species")
+
+dat_all_s <- dat_all_s |> filter(Kegg_id %in% urea_ko)
+
+res_s <- KO_contribution_dat(dat_all = dat_all_s, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "species")
+
+plot_KO_contribution(res_s[[1]], res_s[[2]], res_s[[3]], figure_dir="result/sqm", stem="KO_species_contribution_decontam")
+
+## only reliable KO
+
+dat_all_s_main <- dat_all_s |> filter(Kegg_id %in% urea_ko_reliable)
+
+res_s_main <- KO_contribution_dat(dat_all = dat_all_s_main, dat_anno = dat_anno, sub_project = sub_project, ab_cutoff = 50, tax_rank = "species")
+
+plot_KO_contribution(res_s_main[[1]], res_s_main[[2]], res_s_main[[3]], figure_dir="result/sqm", stem="KO_reliable_species_contribution_decontam")
+```
+
+
+
+
+## session info
+```{r}
+sessionInfo()
+```
+
